@@ -13,7 +13,7 @@ import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
 
-VERSION = '4.1.0'
+VERSION = '4.2.0'
 MODELS = {'GPT-OSS 20B — Fast': 'openai/gpt-oss-20b', 'GPT-OSS 120B — Advanced': 'openai/gpt-oss-120b'}
 LANGUAGES = ['English','Urdu','Korean','Arabic','Hindi','Chinese','Japanese','French','German','Spanish']
 TONES = ['Professional','Academic','Formal','Conversational','Inspirational','Educational','Storytelling','Technical','Persuasive','Thought leadership']
@@ -313,7 +313,9 @@ def ask_groq(api_key, model, task, data, temperature=0.6, structured=False,
 
 
 VISUAL_TYPES = ['Key takeaways', 'Research spotlight', 'Professional announcement', 'Educational infographic']
-VISUAL_SIZES = {'Square · 1200 × 1200': (1200,1200), 'Portrait · 1080 × 1350': (1080,1350), 'Landscape · 1200 × 628': (1200,628)}
+VISUAL_SIZES = {'Portrait · 1080 × 1350 (4:5)': (1080,1350), 'Square · 1080 × 1080 (1:1)': (1080,1080), 'Landscape · 1200 × 628 (1.91:1)': (1200,628)}
+DEFAULT_VISUAL_SIZE = next(iter(VISUAL_SIZES))
+VISUAL_MODES = ['Detailed infographic','Complete post — image series']
 VISUAL_THEMES = {
     'Professional blue': ('#102B46','#EAF3FA','#FFFFFF','#1465A8','#1465A8'),
     'Research teal': ('#123C3B','#E8F3F0','#FFFFFF','#007C75','#007C75'),
@@ -324,30 +326,35 @@ VISUAL_THEMES = {
 
 def validate_visual(data):
     if not isinstance(data, dict): raise AppError('Invalid visual content. Please retry.')
-    headline = nonempty(data.get('headline'))
-    subtitle = nonempty(data.get('subtitle'))
-    points = data.get('points')
-    if not isinstance(points,list) or len(points)!=3:
-        raise AppError('The graphic requires exactly three key points.')
+    def field(key, limit, optional=False):
+        raw=data.get(key,'')
+        if optional and raw=='': return ''
+        value=nonempty(raw)
+        if len(value)>limit: raise AppError(f'Graphic {key} exceeds {limit} characters. Shorten this field.')
+        return value
+    headline=field('headline',100); subtitle=field('subtitle',200)
+    takeaway=field('takeaway',170,True); reference=field('reference',180,True)
+    points=data.get('points')
+    if not isinstance(points,list) or not 2<=len(points)<=5:
+        raise AppError('The graphic requires two to five distinct detail sections.')
     result=[]
-    for p in points:
-        if not isinstance(p,dict): raise AppError('Invalid graphic point.')
-        label=nonempty(p.get('label')); detail=nonempty(p.get('detail'))
-        if len(label)>32 or len(detail)>100: raise AppError('Graphic text is too long. Use shorter phrases.')
+    for point in points:
+        if not isinstance(point,dict): raise AppError('Invalid graphic detail section.')
+        label=nonempty(point.get('label')); detail=nonempty(point.get('detail'))
+        if len(label)>42 or len(detail)>190: raise AppError('Graphic section exceeds 42 heading / 190 detail characters.')
         result.append({'label':label,'detail':detail})
-    if len(headline)>72 or len(subtitle)>125: raise AppError('Graphic headline or subtitle is too long.')
-    if len({p['label'].casefold() for p in result})!=3: raise AppError('Use three distinct graphic points.')
-    return {'headline':headline,'subtitle':subtitle,'points':result}
+    if len({p['label'].casefold() for p in result})!=len(result): raise AppError('Use distinct graphic section headings.')
+    return {'headline':headline,'subtitle':subtitle,'points':result,'takeaway':takeaway,'reference':reference}
 
 
-def visual_request(source, style, audience):
-    return ('Create concise English content for a professional LinkedIn graphic, in JSON with headline (max 72 characters), subtitle (max 125), and points (exactly three distinct objects each with label max 32 characters and detail max 100). Use plain text, no emojis, Markdown, hashtags, or invented facts. Do not imply an achievement unless provided. For research, preserve the scientific meaning and avoid inventing findings. Use the selected audience and style. Return only the JSON object.',
-            {'source':clean_text(source,10000),'graphic_style':style,'target_audience':audience})
+def visual_request(source, style, audience, language='English'):
+    return ('Create a detailed, self-contained LinkedIn infographic grounded in the supplied post. Return only JSON with headline (max 100 characters), subtitle (overview/context, max 200), points (2–5 distinct objects with label max 42 and detail max 190 characters), takeaway (conclusion or practical significance, max 170), reference (exact DOI, URL, publication/source or event details if actually supplied, max 180; otherwise empty string). Prefer 4–5 sections for a substantive source, fewer for short sources. Cover the most important facts, methods or steps, outcomes, numerical values with units, and why they matter, when supplied. Use content-specific headings, not generic filler. Do not fabricate results, achievements, citations, statistics, or unsupported implications. Keep every supplied value accurate; omit minor detail rather than alter facts. Use the output language and plain text without Markdown, hashtags or emojis. Do not imply the image contains all original text. Follow the selected audience and style.',
+            {'source':clean_text(source,10000),'graphic_style':style,'target_audience':audience,'output_language':language})
 
 
-def visual_signature(source, style, audience):
+def visual_signature(source, style, audience, language='English'):
     # Layout choices are deliberately excluded: they are local render settings.
-    return hashlib.sha256(json.dumps([source, style, audience], ensure_ascii=False).encode('utf-8')).hexdigest()
+    return hashlib.sha256(json.dumps([source, style, audience, language], ensure_ascii=False).encode('utf-8')).hexdigest()
 
 
 @lru_cache(maxsize=2)
@@ -441,83 +448,156 @@ def prepare_graphic_text(text, bold=False, notes=None):
     return ''.join(result),base
 
 
-def graphic_png(content, theme='Professional blue', size='Square · 1200 × 1200', style='Key takeaways', author='', notes=None):
-    from PIL import Image, ImageDraw, ImageFont
+def wrap_graphic_text(draw, text, font, width):
+    """Reflow at word boundaries; split very long words/URLs without dropping text."""
+    result=[]
+    for paragraph in text.split('\n'):
+        if not paragraph.strip():
+            result.append(''); continue
+        line=''
+        for word in paragraph.split():
+            candidate=(line+' '+word).strip()
+            if draw.textlength(candidate,font=font)<=width:
+                line=candidate; continue
+            if line: result.append(line); line=''
+            while word and draw.textlength(word,font=font)>width:
+                k=1
+                while k<len(word) and draw.textlength(word[:k+1],font=font)<=width: k+=1
+                while k<len(word) and unicodedata.combining(word[k]): k+=1
+                result.append(word[:k]); word=word[k:]
+            line=word
+        if line: result.append(line)
+    return result or ['']
+
+
+def measured_block(draw, text, base, size, width):
+    f=base.font_variant(size=size)
+    ls=wrap_graphic_text(draw,text,f,width-6)
+    bounds=[draw.textbbox((0,0),line,font=f,anchor='lt') if line else (0,0,0,0) for line in ls]
+    step=max(int(size*1.30),max(b[3]-b[1] for b in bounds)+3)
+    height=len(ls)*step
+    if any(b[2]-b[0]>width for b in bounds):
+        raise AppError('A character or symbol is too wide to fit this image format.')
+    return (f,ls,bounds,step,height)
+
+
+def paint_block(draw, block, x,y,fill):
+    f,ls,bounds,step,_=block
+    for i,(line,b) in enumerate(zip(ls,bounds)):
+        if line: draw.text((x-b[0],y+i*step-b[1]),line,font=f,fill=fill,anchor='lt')
+
+
+def graphic_png(content, theme='Professional blue', size=DEFAULT_VISUAL_SIZE, style='Key takeaways', author='', notes=None):
+    """Render source-grounded details without clipping or silently shortening fields."""
+    from PIL import Image, ImageDraw
     content=validate_visual(content)
     W,H=VISUAL_SIZES[size]
     ink,bg,paper,accent,_=VISUAL_THEMES[theme]
     im=Image.new('RGB',(W,H),bg); d=ImageDraw.Draw(im)
     landscape=H<800
-    margin=48 if landscape else 64
-    def font(n,bold=False):
-        _,base=prepare_graphic_text('123',bold)
-        return base.font_variant(size=n)
-    def lines(text,f,maxwidth):
-        out=[]
-        for para in text.splitlines() or ['']:
-            line=''
-            for word in para.split():
-                candidate=(line+' '+word).strip()
-                if d.textlength(candidate,font=f)<=maxwidth: line=candidate; continue
-                if line: out.append(line); line=''
-                while word and d.textlength(word,font=f)>maxwidth:
-                    k=1
-                    while k<len(word) and d.textlength(word[:k+1],font=f)<=maxwidth: k+=1
-                    while k<len(word) and unicodedata.combining(word[k]): k+=1
-                    out.append(word[:k]); word=word[k:]
-                line=word
-            if line: out.append(line)
-        return out or ['']
-    def fit(text,box,start,minimum,fill,bold=False):
-        text,base=prepare_graphic_text(text,bold,notes)
-        x,y,w,h=box
-        for n in range(start,minimum-1,-1):
-            f=base.font_variant(size=n); ls=lines(text,f,w); step=int(n*1.35)
-            bounds=[d.textbbox((0,0),line,font=f,anchor='lt') for line in ls]
-            if (len(ls)-1)*step+max((b[3] for b in bounds),default=0)<=h and all(b[2]-b[0]<=w for b in bounds):
-                for i,line in enumerate(ls): d.text((x,y+i*step),line,font=f,fill=fill,anchor='lt')
-                return
-        raise AppError('Text does not fit the chosen graphic. Shorten the graphic text or choose portrait. Your original post is unchanged.')
-    header=250 if landscape else int(H*.34)
-    d.rectangle((0,0,W,header),fill=ink)
-    # Abstract motif confined to the far-right edge, not behind content.
-    for j in range(3):
-        x=W-120+j*34; y=25+j*32
-        d.arc((x-36,y,x+95,y+130),65,270,fill=accent,width=5)
-    d.rounded_rectangle((margin,margin-12,margin+48,margin-4),radius=4,fill='#91D6D2' if theme=='Research teal' else '#BDDDF4')
-    fit(style.upper(),(margin,margin+1,W-2*margin-135,30),20,15,'#D5E4F0',True)
-    title_y=margin+37
-    title_h=85 if landscape else 150
-    fit(content['headline'],(margin,title_y,W-2*margin-95,title_h),53 if landscape else 68,29,paper,True)
-    sub_y=title_y+title_h+8
-    fit(content['subtitle'],(margin,sub_y,W-2*margin-45,header-sub_y-12),26 if landscape else 35,18,'#DDE8EF')
-    bottom=H-62 if landscape else H-88
-    top=header+22 if landscape else header+32
-    gap=16 if landscape else 20
-    if landscape:
-        card_w=(W-2*margin-2*gap)//3; card_h=bottom-top-12
+    margin=42 if landscape else 54
+    width=W-2*margin
+    # Readability-first: portrait uses a vertical reading sequence. Square and
+    # landscape use two columns, with a shared row height to avoid overlap.
+    columns=2 if H<=1080 else 1
+    gap=14 if landscape else 18
+    cw=(width-(columns-1)*gap)//columns
+    fields={k:prepare_graphic_text(v,k=='headline',notes) for k,v in content.items() if k!='points'}
+    prepared=[(prepare_graphic_text(p['label'],True,notes),prepare_graphic_text(p['detail'],False,notes)) for p in content['points']]
+    meta=prepare_graphic_text(style.upper(),True,notes)
+    footer=prepare_graphic_text(author.strip() or 'PROFESSIONAL INSIGHTS',True,notes)
+    # Layout is measured first. Reduce size only to a readable floor; if it
+    # still does not fit, explicitly suggest the portrait / image-series mode.
+    options=range(100,69,-2) if not landscape else range(100,71,-2)
+    for scale in options:
+        def sz(n,floor): return max(floor,int(n*scale/100))
+        title=measured_block(d,*fields['headline'],sz(53 if landscape else 58,34),width-20)
+        overview=measured_block(d,*fields['subtitle'],sz(24 if landscape else 31,19 if landscape else 24),width-20)
+        tag=measured_block(d,*meta,sz(17 if landscape else 20,15),width-20)
+        pad=12 if landscape else 19
+        card_inner=cw-2*pad- (40 if columns==1 else 0)
+        blocks=[]
+        for heading,detail in prepared:
+            hd=measured_block(d,*heading,sz(26 if landscape else 32,21 if landscape else 24),card_inner)
+            body=measured_block(d,*detail,sz(23 if landscape else 29,18 if landscape else 23),card_inner)
+            blocks.append((hd,body,2*pad+hd[-1]+5+body[-1]))
+        row_heights=[max(b[-1] for b in blocks[i:i+columns]) for i in range(0,len(blocks),columns)]
+        footer_block=measured_block(d,*footer,sz(17 if landscape else 19,15),width)
+        takeaway=measured_block(d,*fields['takeaway'],sz(23 if landscape else 29,18 if landscape else 23),width-2*pad) if content['takeaway'] else None
+        ref=measured_block(d,*fields['reference'],sz(17 if landscape else 21,15 if landscape else 18),width) if content['reference'] else None
+        header_h=margin+tag[-1]+8+title[-1]+8+overview[-1]+pad
+        required=header_h+gap+sum(row_heights)+gap*(len(row_heights)-1)+gap
+        if takeaway: required+=takeaway[-1]+2*pad+gap
+        if ref: required+=ref[-1]+8
+        required+=footer_block[-1]+margin//2+10
+        if required<=H: break
     else:
-        card_w=W-2*margin; card_h=(bottom-top-2*gap)//3
-    for i,p in enumerate(content['points']):
-        x=margin+i*(card_w+gap) if landscape else margin
-        y=top if landscape else top+i*(card_h+gap)
-        d.rounded_rectangle((x,y,x+card_w,y+card_h),radius=18,fill=paper)
-        # Distinct numbered markers make the reading sequence clear without implying measured data.
-        r=20 if landscape else 27; cx=x+30+r; cy=y+29+r
-        d.ellipse((cx-r,cy-r,cx+r,cy+r),fill=accent)
-        d.text((cx,cy),str(i+1),font=font(22 if landscape else 28,True),fill='white',anchor='mm')
-        if landscape:
-            tx=x+25; ty=y+82
-            fit(p['label'],(tx,ty,card_w-50,57),29,19,ink,True)
-            fit(p['detail'],(tx,ty+63,card_w-50,card_h-ty+y-72),25,16,ink)
-        else:
-            tx=x+118; ty=y+24
-            fit(p['label'],(tx,ty,card_w-145,50),37,24,ink,True)
-            fit(p['detail'],(tx,ty+58,card_w-145,card_h-85),32,19,ink)
-    d.line((margin,H-52 if landscape else H-64,W-margin,H-52 if landscape else H-64),fill=accent,width=2)
-    if author.strip(): fit(author.strip(),(margin,H-39 if landscape else H-48,W-2*margin,38),21,15,ink)
-    else: fit('PROFESSIONAL INSIGHTS',(margin,H-39 if landscape else H-48,W-2*margin,35),19,15,ink,True)
-    out=io.BytesIO(); im.save(out,format='PNG',optimize=True); return out.getvalue()
+        raise AppError('These details cannot fit legibly in this image format. Choose Portrait or Complete post — image series; no text was removed.')
+    d.rectangle((0,0,W,header_h),fill=ink)
+    d.rectangle((margin,margin-10,margin+44,margin-4),fill='#D2E7F4')
+    y=margin
+    paint_block(d,tag,margin,y,'#D2E7F4'); y+=tag[-1]+8
+    paint_block(d,title,margin,y,paper); y+=title[-1]+8
+    paint_block(d,overview,margin,y,'#E5EDF3')
+    y=header_h+gap
+    for r,rh in enumerate(row_heights):
+        for col in range(columns):
+            i=r*columns+col
+            if i>=len(blocks): break
+            hd,body,_=blocks[i]; x=margin+col*(cw+gap)
+            d.rounded_rectangle((x,y,x+cw,y+rh),radius=14,fill=paper)
+            d.rounded_rectangle((x+2,y+12,x+7,y+rh-12),radius=2,fill=accent)
+            tx=x+pad
+            if columns==1:
+                number=measured_block(d,*prepare_graphic_text(str(i+1),True),22,36)
+                paint_block(d,number,tx,y+pad,accent); tx+=40
+            paint_block(d,hd,tx,y+pad,accent)
+            paint_block(d,body,tx,y+pad+hd[-1]+5,ink)
+        y+=rh+gap
+    if takeaway:
+        th=takeaway[-1]+2*pad
+        d.rounded_rectangle((margin,y,W-margin,y+th),radius=12,fill=ink)
+        paint_block(d,takeaway,margin+pad,y+pad,paper); y+=th+gap
+    if ref:
+        paint_block(d,ref,margin,y,ink); y+=ref[-1]+8
+    d.line((margin,y,W-margin,y),fill=accent,width=2)
+    paint_block(d,footer_block,margin,y+8,ink)
+    out=io.BytesIO(); im.save(out,format='PNG',optimize=True)
+    return out.getvalue()
+
+
+def full_post_pngs(text,title,theme,size,notes=None):
+    """Paginate all post text locally at readable sizes. No AI rewriting."""
+    from PIL import Image, ImageDraw
+    if not str(text).strip(): raise AppError('Enter some post content first.')
+    if len(text)>30000: raise AppError('For full-post images, use no more than 30,000 characters at a time.')
+    W,H=VISUAL_SIZES[size]; ink,bg,paper,accent,_=VISUAL_THEMES[theme]
+    landscape=H<800; margin=45 if landscape else 62
+    dummy=Image.new('RGB',(W,H),bg); draw=ImageDraw.Draw(dummy)
+    width=W-2*margin
+    # Render the supplied title as a label, independent of the full post text.
+    title_text,tf=prepare_graphic_text(str(title or 'Professional insights')[:100],True,notes)
+    title_block=measured_block(draw,title_text,tf,36 if landscape else 46,width)
+    header=margin+title_block[-1]+26
+    prepared,base=prepare_graphic_text(text,False,notes)
+    body=measured_block(draw,prepared,base,26 if landscape else 33,width)
+    f,lines,bounds,step,_=body
+    capacity=(H-header-2*margin-26)//step
+    if capacity<1: raise AppError('Image title is too long for this format. Choose portrait or a shorter title.')
+    page_lines=[lines[i:i+capacity] for i in range(0,len(lines),capacity)]
+    result=[]
+    for i,ls in enumerate(page_lines):
+        im=Image.new('RGB',(W,H),bg); d=ImageDraw.Draw(im)
+        d.rectangle((0,0,W,header),fill=ink)
+        paint_block(d,title_block,margin,margin,paper)
+        offset=i*capacity
+        block=(f,ls,bounds[offset:offset+len(ls)],step,len(ls)*step)
+        paint_block(d,block,margin,header+margin//2,ink)
+        d.line((margin,H-margin-18,W-margin,H-margin-18),fill=accent,width=2)
+        foot=measured_block(d,*prepare_graphic_text(f'POST TEXT  /  {i+1:02} OF {len(page_lines):02}',True),18,width)
+        paint_block(d,foot,margin,H-margin-5,accent)
+        out=io.BytesIO(); im.save(out,format='PNG',optimize=True); result.append(out.getvalue())
+    return result
 
 
 SEO_WEIGHTS = {'Keyword relevance':20,'Audience relevance':20,'Hashtag relevance':15,'Opening hook':15,'Readability':10,'Professional authenticity':10,'Call to action':5,'Visual content relevance':5}
@@ -622,18 +702,57 @@ def performance_metrics(impressions,reactions,comments,reposts,clicks=None):
     return {'Impressions':impressions,'Reactions':reactions,'Comments':comments,'Reposts':reposts,'Clicks':clicks if clicks is not None else '', 'Social interactions':interactions,'Social interactions per 100 impressions':round(100*interactions/impressions,2) if impressions else None,'Click-through rate (%)':round(100*clicks/impressions,2) if impressions and clicks is not None else None}
 
 
+MODULES = [
+    ('Post Generator', 'Create a new professional post from a topic.'),
+    ('Post Improver', 'Rewrite, polish or translate an existing draft.'),
+    ('Academic Posts', 'Announce research, publications and achievements.'),
+    ('Content Analyzer', 'Assess writing quality and improve the draft.'),
+    ('Hooks & Hashtags', 'Create audience-relevant hooks and hashtags.'),
+    ('Content Calendar', 'Plan a consistent posting schedule.'),
+    ('AI Assistant', 'Ask follow-up questions and revise content.'),
+    ('History', 'Review, edit and download saved drafts.'),
+    ('Visual Studio', 'Turn a post into a detailed infographic or image series.'),
+    ('SEO Optimizer', 'Improve search keywords and audience relevance.'),
+    ('Carousel', 'Create multi-page visual content for manual posting.'),
+    ('Personal Branding', 'Develop a profile and content strategy.'),
+    ('Comment & Reply', 'Draft authentic professional responses.'),
+    ('Performance', 'Analyze manually entered engagement statistics.'),
+]
+# Streamlit removes unrendered widget values by default. Preserve only input
+# widgets, never trigger widgets, so navigating cannot repeat an API request.
+PERSIST_INPUTS = {'acad_audience_v41', 'acad_tags_v41_count', 'acad_tags_v41_style', 'analysis_audience_v41', 'analysis_tags_v41_count', 'analysis_tags_v41_style', 'author', 'branding_audience_v41', 'branding_goal_v41', 'branding_industry_v41', 'branding_input', 'branding_mode', 'branding_tone_v41', 'cal_audience_v41', 'cal_industry_v41', 'cal_objective_v41', 'cal_tags_v41_count', 'cal_tags_v41_style', 'cal_topic_v41', 'carousel_audience_v41', 'carousel_author', 'carousel_count', 'carousel_input', 'carousel_source', 'carousel_style_v41', 'carousel_theme', 'context_v41', 'control_v41_1028_21', 'control_v41_652_23', 'control_v41_653_19', 'control_v41_654_61', 'control_v41_805_18', 'control_v41_810_25', 'control_v41_826_17', 'control_v41_827_18', 'control_v41_829_20', 'control_v41_829_79', 'control_v41_830_21', 'control_v41_831_21', 'control_v41_832_20', 'control_v41_832_89', 'control_v41_833_16', 'control_v41_833_78', 'control_v41_848_19', 'control_v41_869_18', 'control_v41_892_18', 'control_v41_893_21', 'control_v41_893_88', 'control_v41_895_17', 'designation', 'gen_audience_v41', 'gen_category_v41', 'gen_cta_v41', 'gen_custom_v41', 'gen_emoji_v41', 'gen_industry_v41', 'gen_purpose_v41', 'gen_size_v41', 'gen_tags_v41_count', 'gen_tags_v41_style', 'gen_tone_v41', 'gen_versions_v41', 'groq_manual', 'hooks_audience_v41', 'hooks_industry_v41', 'hooks_tags_v41_count', 'hooks_tags_v41_style', 'metrics_click_available', 'metrics_clicks', 'metrics_comments', 'metrics_date', 'metrics_impressions', 'metrics_reactions', 'metrics_reposts', 'metrics_title', 'reply_audience_v41', 'reply_context', 'reply_mode', 'reply_source', 'reply_tone_v41', 'rewrite_audience_v41', 'rewrite_source', 'rewrite_tags_v41_count', 'rewrite_tags_v41_style', 'seo_audience_v41', 'seo_industry_v41', 'seo_input', 'seo_objective_v41', 'seo_source', 'seo_tags_v41_count', 'seo_tags_v41_style', 'studio_audience_v41', 'studio_edit_headline', 'studio_edit_reference', 'studio_edit_subtitle', 'studio_edit_takeaway', 'studio_footer', 'studio_format', 'studio_full_title', 'studio_input', 'studio_size', 'studio_source', 'studio_style_v41', 'studio_theme', 'topic_v41'}
+PERSIST_DYNAMIC = re.compile(r'^(?:edit_[a-z]+_[0-9a-f]{32}(?:_graphic_(?:style_v41|theme|size|mode))?|studio_edit_(?:label|detail)_[0-9]+|car_[0-9a-f]{32}_[0-9]+_(?:title|body)|carousel_preview_[0-9a-f]{32}|assistant_context_(?:None|[0-9a-f]{32}))$')
+
+def preserve_inputs(state):
+    for key in list(state.keys()):
+        if key in PERSIST_INPUTS or PERSIST_DYNAMIC.fullmatch(key):
+            state[key] = state[key]
+    available = {p['id'] for p in state.get('posts', [])}
+    for key in list(state.keys()):
+        if key=='studio_size' or key.endswith('_graphic_size'):
+            if state[key] not in VISUAL_SIZES: state.pop(key,None)
+    for key in list(state.keys()):
+        if key in ('studio_source','seo_source','carousel_source') or key.startswith('assistant_context_'):
+            if state.get(key) is not None and state[key] not in available:
+                state.pop(key, None)
+
+
 def main():
     import streamlit as st
     st.set_page_config(page_title='AI LinkedIn Post-Agent', page_icon='✍️', layout='wide')
     st.markdown('''<style>
-    .block-container{max-width:1220px;padding-top:2.2rem;padding-bottom:3rem}
+    .block-container{max-width:1550px;padding-top:2.2rem;padding-bottom:3rem}
     .agent-hero{background:linear-gradient(115deg,#084c93,#0a66c2);color:white;padding:1.5rem 1.7rem;border-radius:16px;margin-bottom:1rem}
+    .st-key-module_navigation [data-testid="stButton"] button{min-height:3.2rem;padding:.35rem .2rem;font-size:.83rem;line-height:1.15;white-space:normal;overflow-wrap:anywhere}
+    .st-key-module_navigation [data-testid="stCaptionContainer"] p{font-size:.72rem;line-height:1.25;margin:0}
     .agent-hero h1{color:white;margin:0;font-size:2rem}.agent-hero p{margin:.5rem 0 0;color:#e3efff}
     </style><div class="agent-hero"><h1>AI LinkedIn Post-Agent</h1><p>Create professional content. Build your personal brand. Connect with your audience.</p></div>''', unsafe_allow_html=True)
     st.caption(f'Version {VERSION} · Powered by Groq · Independent application, not affiliated with LinkedIn')
     ss = st.session_state
     for k,v in {'posts':[], 'active_post':None, 'chat':[], 'analysis':None, 'hooks':None, 'calendar':[], 'calendar_spec':None, 'outputs':{}, 'rewrite_source':'', 'author':'', 'designation':'', 'visuals':{}, 'studio_content':None, 'seo_result':None, 'carousel_result':None, 'carousel_render':None, 'branding_result':None, 'reply_result':None, 'metrics_rows':[], 'metrics_advice':None}.items():
         if k not in ss: ss[k] = v
+    ss.setdefault('active_module',0)
+    preserve_inputs(ss)
     def get_secret(name):
         try: return str(st.secrets.get(name,'') or os.getenv(name,'')).strip()
         except Exception: return os.getenv(name,'').strip()
@@ -697,9 +816,39 @@ def main():
             cols[2].download_button('Word DOCX',data,f'{title.replace(" ","_")}.docx','application/vnd.openxmlformats-officedocument.wordprocessingml.document',key=prefix+'_docx')
         except Exception:
             cols[2].caption('Word export unavailable. TXT remains available.')
-    def create_visual(source, style, audience):
-        task,data=visual_request(source,style,audience)
-        return ai(task,data,structured=True,validator=validate_visual,budget=1700)
+    def create_visual(source, style, audience, output_language='English'):
+        task,data=visual_request(source,style,audience,output_language)
+        return ai(task,data,structured=True,validator=validate_visual,budget=2500)
+    def display_graphic(data,theme,size,style,author,key):
+        try:
+            notes=[]
+            png=graphic_png(data,theme,size,style,author,notes=notes)
+            w,h=VISUAL_SIZES[size]
+            st.image(png,caption=f'{w} × {h} px · Detailed infographic',width=min(600,w))
+            if notes: st.caption('Image-only character substitutions: '+'; '.join(notes[:12])+'. Original post unchanged.')
+            st.download_button('Download graphic PNG',png,'linkedin_graphic.png','image/png',key=key+'_png')
+            st.caption('AI selects important details; verify the graphic against your source before publishing.')
+        except AppError as exc: st.warning(str(exc))
+    def full_post_panel(text,title,theme,size,key):
+        st.caption('Preserves the original post wording, including hashtags, across as many readable images as needed. No Groq request is required.')
+        if not text.strip():
+            st.info('Enter some post content first.'); return
+        try:
+            notes=[]; images=full_post_pngs(text,title,theme,size,notes)
+            w,h=VISUAL_SIZES[size]
+            st.caption(f'{len(images)} image(s) · {w} × {h} px each. Upload in order.')
+            for i,png in enumerate(images,1):
+                with st.expander(f'Image {i} of {len(images)}',expanded=i==1):
+                    st.image(png,width=min(550,w))
+                    st.download_button(f'Download image {i}',png,f'linkedin_post_{i:02d}.png','image/png',key=f'{key}_page_{i}')
+            if len(images)>1:
+                import zipfile
+                out=io.BytesIO()
+                with zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED) as z:
+                    for i,png in enumerate(images,1): z.writestr(f'linkedin_post_{i:02d}.png',png)
+                st.download_button('Download all images (ZIP)',out.getvalue(),'linkedin_post_images.zip','application/zip',key=key+'_zip')
+            if notes: st.caption('Image-only character substitutions: '+'; '.join(notes[:12])+'. Original text unchanged.')
+        except AppError as exc: st.warning(str(exc))
     def editor(pid, scope):
         post=get_post(pid)
         if not post: return
@@ -725,35 +874,46 @@ def main():
             st.code(text, language=None, wrap_lines=True)
             st.caption('Use the copy icon in the top-right corner of the text box.')
         with st.expander('Create a graphical image for this post'):
-            st.caption('Generate a concise English infographic to attach alongside this text post.')
+            st.caption('Detailed, source-grounded graphics in standard LinkedIn feed formats. Use the full-post mode to keep every part of a long draft.')
             profile=infer_profile(post['topic'],text,academic=post['tone']=='Academic')
-            style=auto_select(st,'Graphic style',VISUAL_TYPES,profile['visual'],key+'_graphic_style_v41')
             audience=post.get('audience') or profile['audience']
-            st.caption(f'Graphic audience: {audience} (inherited from the post when available).')
-            theme=st.selectbox('Color theme',list(VISUAL_THEMES),key=key+'_graphic_theme')
-            size=st.selectbox('Image size',list(VISUAL_SIZES),key=key+'_graphic_size')
-            if st.button('Generate post graphic',key=key+'_graphic_generate'):
-                result=do(lambda:create_visual(text,style,audience))
-                if result is not None:
-                    cache=ss.visuals.setdefault(pid,{})
-                    cache[visual_signature(text,style,audience)]=result
-                    while len(cache)>8: cache.pop(next(iter(cache)))
-            graphic=ss.visuals.get(pid,{}).get(visual_signature(text,style,audience))
-            if graphic:
-                try:
-                    notes=[]
-                    png=graphic_png(graphic,theme,size,style,ss.author,notes=notes)
-                    st.image(png,caption='Ready-to-review visual post')
-                    if notes: st.caption('Image-only character substitutions: ' + '; '.join(notes[:12]) + ('; …' if len(notes)>12 else '') + '. Original post unchanged.')
-                    st.download_button('Download graphic PNG',png,'linkedin_graphic.png','image/png',key=key+'_graphic_png')
-                except AppError as exc: st.warning(str(exc))
-                st.caption('For editable graphic text and layout controls, use Visual Post Studio.')
+            st.caption(f'Graphic audience: {audience} · Language: {post["language"]}')
+            mode=st.selectbox('Graphic content',VISUAL_MODES,key=key+'_graphic_mode')
+            a,b=st.columns(2)
+            theme=a.selectbox('Color theme',list(VISUAL_THEMES),key=key+'_graphic_theme')
+            size=b.selectbox('LinkedIn image format',list(VISUAL_SIZES),key=key+'_graphic_size')
+            if mode==VISUAL_MODES[1]:
+                full_post_panel(text,post['topic'],theme,size,key+'_full')
             else:
-                st.caption('Generate a graphic for this draft and audience. Theme and size changes update the preview without another AI request.')
+                style=auto_select(st,'Graphic style',VISUAL_TYPES,profile['visual'],key+'_graphic_style_v41')
+                signature=visual_signature(text,style,audience,post['language'])
+                if st.button('Generate detailed graphic',key=key+'_graphic_generate',disabled=not text.strip()):
+                    result=do(lambda:create_visual(text,style,audience,post['language']))
+                    if result is not None:
+                        cache=ss.visuals.setdefault(pid,{})
+                        cache[signature]=result
+                        while len(cache)>8: cache.pop(next(iter(cache)))
+                graphic=ss.visuals.get(pid,{}).get(signature)
+                if graphic:
+                    display_graphic(graphic,theme,size,style,ss.author,key+'_graphic')
+                    st.caption('For editable graphic text, use Visual Studio. For all original wording, switch to Complete post — image series.')
+                else:
+                    st.caption('Generate once for this draft. Color and size changes redraw locally without another Groq request.')
         st.link_button('Open LinkedIn for manual posting', 'https://www.linkedin.com/feed/')
         st.caption('Review and paste your final post into LinkedIn yourself. No LinkedIn account connection or data transfer is performed by this app.')
-    tabs=st.tabs(['✍ Post Generator','↻ Post Improver','🎓 Academic Posts','📊 Content Analyzer','🏷 Hooks & Hashtags','📅 Content Calendar','💬 AI Assistant','📁 History','🎨 Visual Post Studio','🔎 SEO Optimizer','▤ Carousel Generator','Personal Branding','Comment & Reply','Performance Tracker'])
-    with tabs[0]:
+    with st.container(key='module_navigation'):
+        st.markdown('**Application modules**')
+        for start in (0,7):
+            cols=st.columns(7,gap='small')
+            for i,col in enumerate(cols,start):
+                label,description=MODULES[i]
+                col.button(label,key=f'module_nav_{i}',type='primary' if ss.active_module==i else 'secondary',
+                           use_container_width=True,help=description,on_click=lambda index=i:ss.update({'active_module':index}))
+                col.caption(description)
+    active_module=ss.active_module
+    st.divider()
+    st.caption('Module guide: '+MODULES[active_module][1])
+    if active_module == 0:
         st.subheader('Create a LinkedIn post')
         st.caption('Enter a topic. The app proposes audience, industry, tone and SEO settings locally, without using your Groq quota. Optional overrides are below.')
         topic=st.text_input('Topic or subject',max_chars=300,key='topic_v41',placeholder='e.g. Publication of a research paper on supercapacitors')
@@ -798,7 +958,7 @@ def main():
         for i,pid in enumerate(ss.outputs.get('gen',[]),1):
             if get_post(pid):
                 with st.expander(f'Generated version {i}',expanded=i==1): editor(pid,'gen')
-    with tabs[1]:
+    if active_module == 1:
         st.subheader('Improve or rewrite a post')
         with st.container():
             original=st.text_area('Paste your existing post',key='rewrite_source',height=180,max_chars=10000)
@@ -820,7 +980,7 @@ def main():
             a,b=st.columns(2)
             with a: st.markdown('**Original**'); st.text(r['original'])
             with b: st.markdown('**Improved**'); editor(r['id'],'rewrite')
-    with tabs[2]:
+    if active_module == 2:
         st.subheader('Research and academic announcements')
         with st.container():
             kind=st.selectbox('Announcement',['Manuscript publication','Paper acceptance','Conference presentation','Research project completion','Research grant award','PhD completion','Academic appointment','Laboratory achievement','Research collaboration opportunity'],key='control_v41_826_17')
@@ -842,7 +1002,7 @@ def main():
                 pid=add_post(title,'Academic and research achievements','Academic',lang,result,audience,profile['industry']); ss.outputs['academic']=pid; return pid
             do(academic)
         if ss.outputs.get('academic'): editor(ss.outputs['academic'],'academic')
-    with tabs[3]:
+    if active_module == 3:
         st.subheader('LinkedIn content analysis')
         with st.container():
             source=st.text_area('Paste a post to analyze',height=180,max_chars=10000,key='control_v41_848_19')
@@ -863,7 +1023,7 @@ def main():
             for key in ('strengths','weaknesses','suggestions','hooks'):
                 st.markdown('**'+key.title()+'**'); st.text('\n'.join('• '+x for x in result[key]))
             editor(ss.analysis['id'],'analyzer')
-    with tabs[4]:
+    if active_module == 4:
         st.subheader('Hooks, headlines and hashtags')
         with st.container():
             topic=st.text_area('Enter a topic, industry or post',max_chars=10000,key='control_v41_869_18')
@@ -879,7 +1039,7 @@ def main():
             do(hooks)
         if ss.hooks:
             st.text(ss.hooks); downloads(ss.hooks,'hooks','Hooks and Hashtags')
-    with tabs[5]:
+    if active_module == 5:
         st.subheader('AI content calendar')
         st.caption('Generate scheduled content ideas, not automatic LinkedIn publication. Long calendars are generated in small resumable batches.')
         with st.container():
@@ -913,7 +1073,7 @@ def main():
         if ss.calendar:
             st.dataframe(ss.calendar,use_container_width=True,hide_index=True)
             st.download_button('Download calendar CSV',csv_bytes(ss.calendar,CAL_FIELDS),'linkedin_content_calendar.csv','text/csv',key='calendar_csv')
-    with tabs[6]:
+    if active_module == 6:
         st.subheader('AI content assistant')
         options={p['id']:f"{p['topic']} · {p['created']} · {p['id'][:5]}" for p in ss.posts}
         selected=ss.active_post if ss.active_post in options else None
@@ -937,7 +1097,7 @@ def main():
             if st.button('Save latest assistant reply as draft',key='save_chat'):
                 add_post('Assistant draft','General professional updates','Professional',language,answers[-1]); st.success('Saved to history.')
             st.download_button('Download conversation','\n\n'.join(f"{t['role'].title()}: {t['content']}" for t in ss.chat),'linkedin_conversation.txt',key='chat_download')
-    with tabs[7]:
+    if active_module == 7:
         st.subheader('Session history and downloads')
         st.caption('History is temporary and private to this session. Download your work before closing the app or restarting the server.')
         if st.button('Clear all post history',key='clear_posts'):
@@ -956,61 +1116,64 @@ def main():
                 with st.expander(f"{post['topic']} · {post['created']} · {post['tone']}"):
                     st.caption(f"{post['category']} · {post['language']}")
                     editor(pid,'history')
-                    def reuse(p=post): ss.rewrite_source=p['content']
+                    def reuse(p=post):
+                        ss.rewrite_source=p['content']; ss.active_module=1
                     a,b=st.columns(2)
-                    if a.button('Use saved draft in Post Improver',key='reuse_'+pid,on_click=reuse): st.info('Open Post Improver to edit this draft.')
+                    a.button('Use saved draft in Post Improver',key='reuse_'+pid,on_click=reuse)
                     if b.button('Delete post',key='delete_'+pid):
                         ss.posts=[p for p in ss.posts if p['id']!=pid]; ss.visuals.pop(pid,None)
                         if ss.active_post==pid: ss.active_post=None
                         st.rerun()
-    with tabs[8]:
+    if active_module == 8:
         st.subheader('Visual Post Studio')
-        st.caption('Create a downloadable PNG infographic from your post or topic. Groq writes the concise content; Pillow renders the image. No extra API key, image API, or LinkedIn login.')
+        st.caption('Create a detailed infographic or a complete post image series. Standard feed formats, editable details, no extra API key or LinkedIn login.')
         options={p['id']:f"{p['topic']} · {p['id'][:6]}" for p in ss.posts}
         source_id=st.selectbox('Graphic source',[None]+list(options),format_func=lambda x:options.get(x,'Enter a new topic or paste a post'),key='studio_source')
         if source_id:
-            source=get_post(source_id)['content']
+            post=get_post(source_id); source=post['content']; output_language=post['language']
             st.text_area('Selected post',source,disabled=True,key='studio_preview_'+source_id+'_'+hashlib.sha256(source.encode('utf-8')).hexdigest()[:16],height=150)
         else:
-            source=st.text_area('Topic, source facts, or post text',max_chars=10000,key='studio_input',height=150)
-        a,b=st.columns(2)
+            post=None; source=st.text_area('Topic, source facts, or post text',max_chars=10000,key='studio_input',height=150); output_language=language
         profile=infer_profile(source)
-        if source_id and get_post(source_id).get('audience'): profile['audience']=get_post(source_id)['audience']
-        style=auto_select(a,'Graphic type',VISUAL_TYPES,profile['visual'],'studio_style_v41')
-        with b: audience=audience_select('studio_audience_v41',profile=profile)
+        if post and post.get('audience'): profile['audience']=post['audience']
+        mode=st.selectbox('Graphic content',VISUAL_MODES,key='studio_format')
+        a,b=st.columns(2)
         theme=a.selectbox('Color theme',list(VISUAL_THEMES),key='studio_theme')
-        size=b.selectbox('Canvas size',list(VISUAL_SIZES),key='studio_size')
-        if st.button('Generate graphical post',type='primary',key='studio_gen'):
-            result=do(lambda:create_visual(source,style,audience))
-            if result is not None:
-                ss.studio_content={'data':result,'source':source,'style':style,'audience':audience}
-                for k in ['headline','subtitle']+[f'{field}_{i}' for i in range(3) for field in ('label','detail')]:
-                    ss.pop('studio_edit_'+k,None)
-        saved=ss.studio_content
-        if saved and visual_signature(saved['source'],saved['style'],saved['audience'])==visual_signature(source,style,audience):
-            data=saved['data']
-            st.markdown('**Edit the graphic text**')
-            st.caption('Graphics use English by default. Installed fonts also support many non-Latin scripts. Shorten text if needed and review all claims before publishing.')
-            headline=st.text_input('Headline',data['headline'],max_chars=72,key='studio_edit_headline')
-            subtitle=st.text_area('Subtitle',data['subtitle'],max_chars=125,key='studio_edit_subtitle')
-            points=[]
-            for i,p in enumerate(data['points']):
-                c,d=st.columns([1,2])
-                label=c.text_input(f'Point {i+1} heading',p['label'],max_chars=32,key=f'studio_edit_label_{i}')
-                detail=d.text_input(f'Point {i+1} description',p['detail'],max_chars=100,key=f'studio_edit_detail_{i}')
-                points.append({'label':label,'detail':detail})
-            author=st.text_input('Graphic footer / author name (optional)',ss.author,max_chars=100,key='studio_footer')
-            try:
-                notes=[]
-                png=graphic_png({'headline':headline,'subtitle':subtitle,'points':points},theme,size,style,author,notes=notes)
-                st.image(png,caption='LinkedIn graphic preview')
-                if notes: st.caption('Image-only character substitutions: ' + '; '.join(notes[:12]) + ('; …' if len(notes)>12 else '') + '. Original text unchanged.')
-                st.download_button('Download PNG image',png,'linkedin_visual_post.png','image/png',key='studio_png',type='primary')
-            except AppError as exc: st.warning(str(exc))
-            st.link_button('Open LinkedIn to attach the downloaded image','https://www.linkedin.com/feed/')
+        size=b.selectbox('LinkedIn image format',list(VISUAL_SIZES),key='studio_size')
+        if mode==VISUAL_MODES[1]:
+            title=st.text_input('Image title',post['topic'][:100] if post else 'Professional insights',max_chars=100,key='studio_full_title')
+            full_post_panel(source,title,theme,size,'studio_full')
         else:
-            st.caption('Generate content for the selected source, graphic type and audience. Color and canvas changes render instantly after generation.')
-    with tabs[9]:
+            style=auto_select(a,'Graphic type',VISUAL_TYPES,profile['visual'],'studio_style_v41')
+            with b: audience=audience_select('studio_audience_v41',profile=profile)
+            sig=visual_signature(source,style,audience,output_language)
+            if st.button('Generate graphical post',type='primary',key='studio_gen',disabled=not source.strip()):
+                result=do(lambda:create_visual(source,style,audience,output_language))
+                if result is not None:
+                    ss.studio_content={'data':result,'signature':sig}
+                    for k in list(ss.keys()):
+                        if k.startswith('studio_edit_'): ss.pop(k,None)
+            saved=ss.studio_content
+            if saved and saved.get('signature')==sig:
+                data=saved['data']
+                st.markdown('**Edit the graphic content**')
+                st.caption('Review details and source references. If the text is too dense for the selected format, use portrait or the complete-post image series.')
+                headline=st.text_input('Headline',data['headline'],max_chars=100,key='studio_edit_headline')
+                subtitle=st.text_area('Overview',data['subtitle'],max_chars=200,key='studio_edit_subtitle')
+                points=[]
+                for i,point in enumerate(data['points']):
+                    c,d=st.columns([1,2])
+                    label=c.text_input(f'Section {i+1} heading',point['label'],max_chars=42,key=f'studio_edit_label_{i}')
+                    detail=d.text_area(f'Section {i+1} detail',point['detail'],max_chars=190,key=f'studio_edit_detail_{i}')
+                    points.append({'label':label,'detail':detail})
+                takeaway=st.text_area('Conclusion / key takeaway',data['takeaway'],max_chars=170,key='studio_edit_takeaway')
+                reference=st.text_input('Source / DOI (optional)',data['reference'],max_chars=180,key='studio_edit_reference')
+                author=st.text_input('Graphic footer / author name (optional)',ss.author,max_chars=100,key='studio_footer')
+                display_graphic(dict(headline=headline,subtitle=subtitle,points=points,takeaway=takeaway,reference=reference),theme,size,style,author,'studio_graphic')
+            else:
+                st.caption('Generate content for this source, type and audience. Theme and format changes render locally.')
+        st.link_button('Open LinkedIn to attach the downloaded image','https://www.linkedin.com/feed/')
+    if active_module == 9:
         st.subheader('SEO and intelligent hashtag optimizer')
         st.caption('AI relevance assessment, not a LinkedIn algorithm score. No live hashtag volume, verified trends or reach prediction.')
         with st.container():
@@ -1045,7 +1208,7 @@ def main():
             else: st.caption('No hashtags requested.')
             st.markdown('**Recommended improvements**'); st.text('\n'.join('• '+x for x in r['improvements']))
             editor(ss.seo_result['id'],'seo')
-    with tabs[10]:
+    if active_module == 10:
         st.subheader('Carousel Generator')
         st.caption('Create editable, template-based visual slides, then download a PDF document for manual LinkedIn sharing or a ZIP of PNG pages.')
         source_id=st.selectbox('Carousel source',[None]+[p['id'] for p in ss.posts],format_func=lambda x:(get_post(x)['topic']+' · '+x[:5]) if x else 'Paste topic or content',key='carousel_source')
@@ -1088,7 +1251,7 @@ def main():
                 b.download_button('Download all PNG pages',render['zip'],'linkedin_carousel_png.zip','application/zip',key='carousel_zip')
             except AppError as exc: st.warning(str(exc))
         else: st.caption('Generate content for the current source and settings. No stale preview is displayed.')
-    with tabs[11]:
+    if active_module == 11:
         st.subheader('Personal Branding & Profile Advisor')
         with st.container():
             source=st.text_area('Paste background, profile text, article or verified achievements',max_chars=10000,height=180,key='branding_input')
@@ -1104,7 +1267,7 @@ def main():
             if result is not None: ss.branding_result=result
         if ss.branding_result:
             st.text(ss.branding_result); downloads(ss.branding_result,'branding','Personal Branding')
-    with tabs[12]:
+    if active_module == 12:
         st.subheader('Comment & Reply Assistant')
         st.caption('Draft authentic, individual responses for manual use. No automated engagement or bulk posting.')
         with st.container():
@@ -1120,7 +1283,7 @@ def main():
             if result is not None: ss.reply_result=result
         if ss.reply_result:
             st.code(ss.reply_result,language=None,wrap_lines=True); downloads(ss.reply_result,'reply','LinkedIn Reply')
-    with tabs[13]:
+    if active_module == 13:
         st.subheader('Performance Tracker — manual metrics')
         st.caption('Enter your own LinkedIn analytics. Rates are simple descriptive calculations, not LinkedIn’s official engagement metric or predictions. No account connection.')
         with st.form('metrics_form'):
